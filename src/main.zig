@@ -289,9 +289,32 @@ const AudioOutput = struct {
     }
 };
 
+
+fn DebugTimer(clock: Io.Clock) type {
+    return struct {
+        last_count: Io.Timestamp = Io.Timestamp.zero,
+
+        fn reset(this: *@This()) void {
+            this.last_count = clock.now(global_io);
+        }
+        fn count_milis(this: *@This()) f32 {
+            const now = clock.now(global_io);
+
+            const delta = this.last_count.durationTo(now);
+
+            this.last_count = now;
+
+            return @as(f32, @floatFromInt(delta.nanoseconds)) / std.time.ns_per_ms;
+        }
+    };
+}
+
 var running = true;
 
-pub fn main() !void {
+var global_io: Io = undefined;
+pub fn main(init: std.process.Init) !void {
+    global_io = init.io;
+
     const hInstance = win.GetModuleHandleW(null) orelse unreachable;
 
     global_back_buffer.resize(.{ .height = 720, .width = 1280 });
@@ -335,6 +358,9 @@ pub fn main() !void {
     sound_output.update_audio_buffer();
     sound_output.play();
 
+    var frame_timer = DebugTimer(.awake){};
+    frame_timer.reset();
+
     var message: win.MSG = undefined;
     while (running) {
         while (true) {
@@ -363,6 +389,8 @@ pub fn main() !void {
         global_back_buffer.copy_to_window(dc, window_size);
 
         sound_output.update_audio_buffer();
+
+        std.debug.print("frame time: {d}ms\n", .{ frame_timer.count_milis() });
     }
 
     std.debug.print("END\n", .{});
