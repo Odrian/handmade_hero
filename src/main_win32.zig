@@ -192,11 +192,12 @@ const AudioOutput = struct {
     const samples_per_second = 48000;
     const audio_buffer_size = samples_per_second * bytes_per_sample * 1;
 
-    const audio_buffer_max_write_frames = 3;
-    const audio_buffer_max_write_samples = (samples_per_second / (60 / audio_buffer_max_write_frames));
+    const audio_buffer_max_write_ms = 100;
+    const audio_buffer_max_write_samples = (samples_per_second * audio_buffer_max_write_ms / std.time.ms_per_s);
     const audio_buffer_max_write_bytes = audio_buffer_max_write_samples * bytes_per_sample;
 
-    const audio_buffer_write_offset = samples_per_second / 120 * bytes_per_sample; // 8ms
+    const audio_buffer_write_offset_ms = 17;
+    const audio_buffer_write_offset = samples_per_second * audio_buffer_write_offset_ms / std.time.ms_per_s * bytes_per_sample; // 8ms
 
     fn init_direct_sound(sound: *@This(), window: win.HWND) void {
         sound.out_data.samples_per_second = samples_per_second;
@@ -301,7 +302,7 @@ pub fn main(init: std.process.Init) !void {
 
     g_instance = win.GetModuleHandleW(null) orelse unreachable;
 
-    const memmory_base_ptr: *anyopaque = @ptrFromInt(if (INTERNAL) (1 << 40) else 0);
+    const memmory_base_ptr: ?*anyopaque = @ptrFromInt(if (INTERNAL) (1 << 40) else 0);
 
     const memory: *engine.Memory = @ptrCast(@alignCast(
         win.VirtualAlloc(memmory_base_ptr, @intCast(@sizeOf(engine.Memory)), .{ .COMMIT = 1, .RESERVE = 1 }, .{ .PAGE_READWRITE = 1 }) orelse unreachable
@@ -386,14 +387,27 @@ pub fn main(init: std.process.Init) !void {
             &input_state,
         );
 
-        const window_size = get_window_size(g_window);
-        global_back_buffer.copy_to_window(dc, window_size);
+        keyboard_state.next_tick();
 
         audio_output.update_audio_buffer();
 
-        // std.debug.print("frame time: {d}ms\n", .{frame_timer.count_milis()});
+        const frame_micro = frame_timer.count_micro();
+        const target_frame_micro: comptime_float = @as(comptime_float, std.time.us_per_s) / 60.0;
 
-        keyboard_state.next_tick();
+        const sleep_micro = @max(0, -50 + @as(i32, @trunc(target_frame_micro - frame_micro)));
+        if (sleep_micro > 0) {
+            const sleep_duration = Io.Duration.fromMicroseconds(sleep_micro);
+            my_io.sleep(sleep_duration);
+        }
+        frame_timer.reset();
+
+        const window_size = get_window_size(g_window);
+        global_back_buffer.copy_to_window(dc, window_size);
+
+        std.debug.print("frame time: {d} / {d} us\n", .{
+            @as(u32, @intFromFloat(frame_micro)),
+            @as(comptime_int, @intFromFloat(target_frame_micro)),
+        });
     }
 
     std.debug.print("END\n", .{});

@@ -18,16 +18,20 @@ pub fn DebugTimer(clock: Io.Clock) type {
         pub fn reset(this: *@This()) void {
             this.last_count = clock.now(global_io);
         }
-        pub fn count_milis(this: *@This()) f32 {
+        pub fn count_micro(this: *@This()) f32 {
             const now = clock.now(global_io);
 
             const delta = this.last_count.durationTo(now);
 
             this.last_count = now;
 
-            return @as(f32, @floatFromInt(delta.nanoseconds)) / std.time.ns_per_ms;
+            return @as(f32, @floatFromInt(delta.nanoseconds)) / std.time.ns_per_us;
         }
     };
+}
+
+pub fn sleep(duration: Io.Duration) void {
+    global_io.sleep(duration, .awake) catch {};
 }
 
 pub fn read_file_blocking(path: []const u8, allocator: Allocator) error{OutOfMemory,FileNotFound}![]u8 {

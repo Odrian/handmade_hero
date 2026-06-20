@@ -104,10 +104,10 @@ pub fn update_and_render(
     input: *InputState,
 ) void {
     if (input.keyboard.keys['W'].is_down != 0) {
-        memory.offsetY += 5;
+        memory.offsetY += 1;
     }
     if (input.keyboard.keys['S'].is_down != 0) {
-        memory.offsetY -= 5;
+        memory.offsetY -= 1;
     }
 
     update_buffer_image(buffer, memory);
@@ -119,13 +119,17 @@ pub fn update_and_render(
 fn update_buffer_image(_buffer: *const BackBuffer, memory: *Memory) void {
     const buffer = _buffer.*;
     var pixel_ptr: [*]u32 = @ptrCast(@alignCast(buffer.ptr.?));
-    var y: i32 = 0;
-    while (y < buffer.size.height) : (y += 1) {
-        var x: i32 = 0;
-        while (x < buffer.size.width) : (x += 1) {
+
+    const x0 = memory.offsetX;
+    const y0 = memory.offsetY;
+
+    var y: i32 = y0;
+    while (y < buffer.size.height + y0) : (y += 1) {
+        var x: i32 = x0;
+        while (x < buffer.size.width + x0) : (x += 1) {
             const d = 40;
-            const dx: u32 = @intCast(@mod(x + @divFloor(memory.offsetX, 5), d));
-            const dy: u32 = @intCast(@mod(y + memory.offsetY, d));
+            const dx: u32 = @intCast(@mod(x, d));
+            const dy: u32 = @intCast(@mod(y, d));
             const bright0: u32 = (dx + dy) * 256 / (d * 2 - 1);
             const bright = bright0 | (bright0 << 8) | (bright0 << 16);
 
@@ -162,7 +166,8 @@ fn output_audio(_audio: *const AudioBuffer) void {
         else
             1.0;
 
-        const arg = @as(f64, @floatFromInt(audio.time)) / period;
+        const _arg: f64 = @as(f64, @floatFromInt(audio.time)) / period;
+        const arg: f32 = @floatCast(@mod(_arg, std.math.pi * 2));
         const sin_value = std.math.sin(arg * note_c) + std.math.sin(arg * note_e) + std.math.sin(arg * note_g);
         const sin_value2 = std.math.sin(arg * note_c) + std.math.sin(arg * note_eb) + std.math.sin(arg * note_g);
         const value: i16 = @as(i16, @intFromFloat(sin_value * 1000 * env));
