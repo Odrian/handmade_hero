@@ -13,9 +13,6 @@ const L = win.L;
 const engine = @import("engine.zig");
 const my_io = @import("my_io.zig");
 
-var g_hInstance: win.HINSTANCE = null;
-var g_hwnd: win.HWND = null;
-
 fn get_window_size(window: win.HWND) engine.WindowSize {
     var rect: win.RECT = undefined;
     _ = win.GetClientRect(window, &rect);
@@ -30,7 +27,6 @@ fn get_rect_size(rect: win.RECT) engine.WindowSize {
     };
 }
 
-var flag: bool = false;
 fn WindowProc(
     window: win.HWND,
     message: u32,
@@ -52,20 +48,11 @@ fn WindowProc(
         },
         // win.WM_SYSKEYDOWN, win.WM_SYSKEYUP, // NOTE: alt+f4 etc work by DefWindowProcW
         win.WM_KEYDOWN, win.WM_KEYUP => {
-            const key_code: u16 = @intCast(wParam);
-            const was_down = (lParam & (1 << 30)) != 0;
-            const is_down = (lParam & (1 << 31)) == 0;
-
-            const event = engine.KeyboardEvent{
-                .key_code = key_code,
-
-                .was_down = was_down,
-                .is_down = is_down,
-
-                .just_pressed = is_down & !was_down,
-                .just_released = !is_down & was_down,
-            };
-            keyboard_event_buffer.write.push(event);
+            if (wParam < std.math.maxInt(u8)) {
+                const key_code: u8 = @intCast(wParam);
+                const is_down = (lParam & (1 << 31)) == 0;
+                keyboard_state.keys[key_code].update_key(is_down);
+            }
         },
         win.WM_ACTIVATEAPP => {}, // when window showed after being hidden
         win.WM_PAINT => {
@@ -86,9 +73,15 @@ fn WindowProc(
 }
 
 fn FixedSizeBuffer(elem: type, size: comptime_int) type {
+    comptime {
+        if (!(size > 0 and size <= std.math.maxInt(u16))) {
+            @compileError("size must be in range");
+        }
+    }
     return struct {
         buffer: [size]elem = undefined,
-        length: u8 = 0,
+        length: u16 = 0,
+
 
         fn clear(this: *@This()) void {
             this.length = 0;
@@ -114,14 +107,17 @@ fn SwapBuffer(elem: type) type {
             this.write = &this.elems[0];
             this.read = &this.elems[1];
         }
-        fn swap(this: *@This()) void {
+        fn swap_reset(this: *@This()) void {
             this.read.* = std.mem.zeroes(elem);
+            std.mem.swap(*elem, &this.write, &this.read);
+        }
+        fn swap(this: *@This()) void {
             std.mem.swap(*elem, &this.write, &this.read);
         }
     };
 }
 
-var keyboard_event_buffer: SwapBuffer(FixedSizeBuffer(engine.KeyboardEvent, 8)) = .{};
+var keyboard_state: engine.InputState.KeyboardState = .{};
 var keyboard_text_buffer: SwapBuffer(FixedSizeBuffer(u21, 8)) = .{};
 
 var global_back_buffer: BackBufferWin32 = .{};
@@ -291,22 +287,19 @@ const AudioOutput = struct {
         @memset(sound.out_data.ptr[0 .. audio_buffer_max_write_samples * channels], 0);
         sound.out_data.time += time_delta_samples;
     }
-
-    fn align4(num: u32) u32 {
-        return std.mem.alignBackward(u32, num, 4);
-    }
 };
+
+var g_instance: win.HINSTANCE = undefined;
+var g_window: win.HWND = undefined;
 
 var running = true;
 
 pub fn main(init: std.process.Init) !void {
-    my_io.global_io = init.io;
-
-    const hInstance = win.GetModuleHandleW(null) orelse unreachable;
-
+    my_io.init_io(init.io);
     global_back_buffer.resize(.{ .height = 720, .width = 1280 });
-    keyboard_event_buffer.init();
     keyboard_text_buffer.init();
+
+    g_instance = win.GetModuleHandleW(null) orelse unreachable;
 
     const memmory_base_ptr: *anyopaque = @ptrFromInt(if (INTERNAL) (1 << 40) else 0);
 
@@ -322,12 +315,12 @@ pub fn main(init: std.process.Init) !void {
     };
     window_class.hCursor = win.LoadCursorW(null, win.IDC_ARROW) orelse unreachable;
     window_class.lpfnWndProc = &WindowProc;
-    window_class.hInstance = hInstance;
+    window_class.hInstance = g_instance;
     window_class.lpszClassName = L("EngineWindowClass");
 
     if (win.RegisterClassW(&window_class) == 0) unreachable;
 
-    const window = win.CreateWindowExW(
+    g_window = win.CreateWindowExW(
         .{},
         window_class.lpszClassName,
         L("Handmade Window"),
@@ -347,14 +340,14 @@ pub fn main(init: std.process.Init) !void {
         win.CW_USEDEFAULT,
         null,
         null,
-        hInstance,
+        g_instance,
         null,
     ) orelse unreachable;
 
-    const dc = win.GetDC(window) orelse unreachable;
+    const dc = win.GetDC(g_window) orelse unreachable;
 
     var audio_output = AudioOutput{};
-    audio_output.init_direct_sound(window);
+    audio_output.init_direct_sound(g_window);
     audio_output.update_audio_buffer();
     audio_output.play();
 
@@ -364,7 +357,7 @@ pub fn main(init: std.process.Init) !void {
     var message: win.MSG = undefined;
     while (running) {
         while (true) {
-            const message_result = win.PeekMessageW(&message, window, 0, 0, .{ .REMOVE = 1 });
+            const message_result = win.PeekMessageW(&message, g_window, 0, 0, .{ .REMOVE = 1 });
             if (message_result <= 0) break;
 
             _ = win.TranslateMessage(&message);
@@ -375,27 +368,32 @@ pub fn main(init: std.process.Init) !void {
             var controller_state: win.XINPUT_STATE = undefined;
             if (win.XInputGetState(index, &controller_state) == @intFromEnum(win.ERROR_SUCCESS)) {
                 const pad = controller_state.Gamepad;
-                _ = pad;
+                _ = pad; // TODO
             }
         }
 
-        keyboard_event_buffer.swap();
-        keyboard_text_buffer.swap();
+        keyboard_text_buffer.swap_reset();
+        var input_state: engine.InputState = .{
+            .keyboard = keyboard_state,
+            .keyboard_text_input = keyboard_text_buffer.read.get_slice(),
+            // .pad = std.mem.zeroes([4]?engine.InputState.PadState),
+        };
 
         engine.update_and_render(
             memory,
             &global_back_buffer.buffer,
             &audio_output.out_data,
-            keyboard_event_buffer.read.*.get_slice(),
-            keyboard_text_buffer.read.*.get_slice(),
+            &input_state,
         );
 
-        const window_size = get_window_size(window);
+        const window_size = get_window_size(g_window);
         global_back_buffer.copy_to_window(dc, window_size);
 
         audio_output.update_audio_buffer();
 
-        std.debug.print("frame time: {d}ms\n", .{frame_timer.count_milis()});
+        // std.debug.print("frame time: {d}ms\n", .{frame_timer.count_milis()});
+
+        keyboard_state.next_tick();
     }
 
     std.debug.print("END\n", .{});

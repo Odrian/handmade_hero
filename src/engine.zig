@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const my_io = @import("my_io.zig");
+
 pub const WindowSize = struct {
     width: i32,
     height: i32,
@@ -18,19 +20,79 @@ pub const AudioBuffer = struct {
     time: u64 = 0,
 };
 
-pub const KeyboardEvent = struct {
-    key_code: u16,
+pub const InputState = struct{
+    keyboard_text_input: []u21,
 
-    was_down: bool,
-    is_down: bool,
+    // pad: [4]?PadState,
+    keyboard: KeyboardState,
 
-    just_pressed: bool,
-    just_released: bool,
+    pub const KeyboardState = struct{
+        // TODO: platform dependent key enums
+        keys: [256]KeyState = std.mem.zeroes([256]KeyState),
+
+        pub fn next_tick(this: *@This()) void {
+            for (&this.keys) |*key| {
+                key.next_tick();
+            }
+        }
+    };
+
+    pub const PadState = struct{
+        buttons: [pad_buttons_count]KeyState,
+        left_trigger: u8,
+        right_trigger: u8,
+        sThumbLX: i16,
+        sThumbLY: i16,
+        sThumbRX: i16,
+        sThumbRY: i16,
+    };
+
+    pub const KeyState = packed struct(u4){
+        // TODO: maybe capture just is_down + half_presses_count
+        was_down: u1,
+        is_down: u1,
+
+        just_pressed: u1,
+        just_released: u1,
+
+        pub fn update_key(this: *@This(), _is_down: bool) void {
+            const is_down: u1 = @intFromBool(_is_down);
+            const was_down = this.was_down;
+
+            this.is_down = is_down;
+            this.just_pressed = (~was_down) & is_down;
+            this.just_released = was_down & (~is_down);
+        }
+        pub fn next_tick(this: *@This()) void {
+            this.was_down = this.is_down;
+            this.just_pressed = 0;
+            this.just_released = 0;
+        }
+    };
+
+    const pad_buttons_count = std.meta.fields(pad_buttons).len;
+    pub const pad_buttons = enum(u8){
+        DPAD_UP = 0,
+        DPAD_DOWN,
+        DPAD_LEFT,
+        DPAD_RIGHT,
+        START,
+        BACK,
+        LEFT_THUMB,
+        RIGHT_THUMB,
+        LEFT_SHOULDER,
+        RIGHT_SHOULDER,
+        A,
+        B,
+        X,
+        Y,
+    };
 };
 
 pub const Memory = struct {
     offsetX: i32 = 0,
     offsetY: i32 = 0,
+    buffer: [128]u8,
 };
 
 // ---
@@ -39,18 +101,13 @@ pub fn update_and_render(
     memory: *Memory,
     buffer: *const BackBuffer,
     audio: *const AudioBuffer,
-    keyboard_events: []KeyboardEvent,
-    keyboard_text_input: []u21,
+    input: *InputState,
 ) void {
-    _ = keyboard_text_input;
-
-    for (keyboard_events) |event| {
-        if (event.key_code == 'W' and event.is_down) {
-            memory.offsetY += 5;
-        }
-        if (event.key_code == 'S' and event.is_down) {
-            memory.offsetY -= 5;
-        }
+    if (input.keyboard.keys['W'].is_down != 0) {
+        memory.offsetY += 5;
+    }
+    if (input.keyboard.keys['S'].is_down != 0) {
+        memory.offsetY -= 5;
     }
 
     update_buffer_image(buffer, memory);
