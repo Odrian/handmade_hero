@@ -1,34 +1,36 @@
 const std = @import("std");
 const Io = std.Io;
 
+const buildin = @import("builtin");
+const INTERNAL = buildin.mode == .Debug;
+
 const win32 = @import("win32");
 const win = win32.everything;
 const win_ds = win32.media.audio.direct_sound;
 const win_audio = win32.media.audio;
 const L = win.L;
 
+const engine = @import("engine.zig");
+const my_io = @import("my_io.zig");
+
 var g_hInstance: win.HINSTANCE = null;
 var g_hwnd: win.HWND = null;
 
-
-const WindowSize = struct  {
-    width: i32, height: i32,
-};
-
-fn get_window_size(window: win.HWND) WindowSize {
+fn get_window_size(window: win.HWND) engine.WindowSize {
     var rect: win.RECT = undefined;
     _ = win.GetClientRect(window, &rect);
 
     return get_rect_size(rect);
 }
 
-fn get_rect_size(rect: win.RECT) WindowSize {
+fn get_rect_size(rect: win.RECT) engine.WindowSize {
     return .{
         .width = rect.right - rect.left,
         .height = rect.bottom - rect.top,
     };
 }
 
+var flag: bool = false;
 fn WindowProc(
     window: win.HWND,
     message: u32,
@@ -43,13 +45,18 @@ fn WindowProc(
             std.debug.print("closed\n", .{});
             running = false;
         },
+        win.WM_CHAR => {
+            const key_code: u21 = @intCast(wParam);
+
+            keyboard_text_buffer.write.push(key_code);
+        },
         // win.WM_SYSKEYDOWN, win.WM_SYSKEYUP, // NOTE: alt+f4 etc work by DefWindowProcW
         win.WM_KEYDOWN, win.WM_KEYUP => {
             const key_code: u16 = @intCast(wParam);
             const was_down = (lParam & (1 << 30)) != 0;
             const is_down = (lParam & (1 << 31)) == 0;
 
-            const event = KeyboardEvent{
+            const event = engine.KeyboardEvent{
                 .key_code = key_code,
 
                 .was_down = was_down,
@@ -58,7 +65,7 @@ fn WindowProc(
                 .just_pressed = is_down & !was_down,
                 .just_released = !is_down & was_down,
             };
-            _ = event;
+            keyboard_event_buffer.write.push(event);
         },
         win.WM_ACTIVATEAPP => {}, // when window showed after being hidden
         win.WM_PAINT => {
@@ -78,38 +85,82 @@ fn WindowProc(
     return result;
 }
 
-var global_back_buffer: BackBuffer = .{};
-const BackBuffer = struct {
-    info: win.BITMAPINFO = std.mem.zeroes(win.BITMAPINFO),
-    buffer: ?*anyopaque = null,
+fn FixedSizeBuffer(elem: type, size: comptime_int) type {
+    return struct {
+        buffer: [size]elem = undefined,
+        length: u8 = 0,
 
-    size: WindowSize = std.mem.zeroes(WindowSize),
+        fn clear(this: *@This()) void {
+            this.length = 0;
+        }
+        fn get_slice(this: *@This()) []elem {
+            return this.buffer[0..this.length];
+        }
+        fn push(this: *@This(), value: elem) void {
+            if (this.length < size) {
+                this.buffer[this.length] = value;
+                this.length += 1;
+            }
+        }
+    };
+}
+fn SwapBuffer(elem: type) type {
+    return struct {
+        elems: [2]elem = std.mem.zeroes([2]elem),
+        write: *elem = undefined,
+        read: *elem = undefined,
+
+        fn init(this: *@This()) void {
+            this.write = &this.elems[0];
+            this.read = &this.elems[1];
+        }
+        fn swap(this: *@This()) void {
+            this.read.* = std.mem.zeroes(elem);
+            std.mem.swap(*elem, &this.write, &this.read);
+        }
+    };
+}
+
+var keyboard_event_buffer: SwapBuffer(FixedSizeBuffer(engine.KeyboardEvent, 8)) = .{};
+var keyboard_text_buffer: SwapBuffer(FixedSizeBuffer(u21, 8)) = .{};
+
+var global_back_buffer: BackBufferWin32 = .{};
+const BackBufferWin32 = struct {
+    info: win.BITMAPINFO = std.mem.zeroes(win.BITMAPINFO),
+    buffer: engine.BackBuffer = .{},
 
     const bytes_per_pixel: u32 = 4;
 
     fn copy_to_window(
         buffer: *@This(),
         context: ?win.HDC,
-        window_size: WindowSize,
+        window_size: engine.WindowSize,
     ) void {
-        if (buffer.buffer == null) unreachable;
+        if (buffer.buffer.ptr == null) unreachable;
 
         _ = win.StretchDIBits(
             context,
-            0, 0, window_size.width, window_size.height,
-            0, 0, buffer.size.width, buffer.size.height,
-            buffer.buffer,
+            0,
+            0,
+            window_size.width,
+            window_size.height,
+            0,
+            0,
+            buffer.buffer.size.width,
+            buffer.buffer.size.height,
+            buffer.buffer.ptr,
             &buffer.info,
-            .RGB_COLORS, win.SRCCOPY,
+            .RGB_COLORS,
+            win.SRCCOPY,
         );
     }
 
-    fn resize(buffer: *@This(), window_size: WindowSize) void {
-        if (buffer.buffer != null) {
-            _ = win.VirtualFree(buffer.buffer, 0, .RELEASE);
+    fn resize(buffer: *@This(), window_size: engine.WindowSize) void {
+        if (buffer.buffer.ptr != null) {
+            _ = win.VirtualFree(buffer.buffer.ptr, 0, .RELEASE);
         }
 
-        buffer.size = window_size;
+        buffer.buffer.size = window_size;
 
         buffer.info.bmiHeader = .{
             .biSize = @sizeOf(win.BITMAPINFOHEADER),
@@ -127,60 +178,41 @@ const BackBuffer = struct {
 
         const buffer_size = window_size.width * window_size.height * bytes_per_pixel;
         // VirtualAlloc zeroed memory
-        buffer.buffer = win.VirtualAlloc(
-            null, @intCast(buffer_size),
-            .{ .COMMIT = 1, .RESERVE = 1 },
-            .{ .PAGE_READWRITE = 1 }
-        ) orelse unreachable;
+        buffer.buffer.ptr = win.VirtualAlloc(null, @intCast(buffer_size), .{ .COMMIT = 1, .RESERVE = 1 }, .{ .PAGE_READWRITE = 1 }) orelse unreachable;
     }
-};
-
-var offsetX: u32 = 0;
-var offsetY: u32 = 0;
-fn update_buffer_image(buffer: *BackBuffer) void {
-    var pixel_ptr: [*]u32 = @ptrCast(@alignCast(buffer.buffer.?));
-    var y: u32 = 0;
-    while (y < buffer.size.height) : (y += 1) {
-        var x: u32 = 0;
-        while (x < buffer.size.width) : (x += 1) {
-            const d: u32 = 40;
-            const dx: u32 = (x + offsetX / 5) % d;
-            const dy: u32 = (y + offsetY) % d;
-            const bright0: u32 = (dx + dy) * 256 / (d * 2 - 1);
-            const bright = bright0 | (bright0 << 8) | (bright0 << 16);
-
-            pixel_ptr[0] = bright;
-
-            pixel_ptr += 1;
-        }
-    }
-    offsetX += 1;
-}
-
-const KeyboardEvent = struct {
-    key_code: u16,
-
-    was_down: bool,
-    is_down: bool,
-
-    just_pressed: bool,
-    just_released: bool,
 };
 
 const AudioOutput = struct {
     // NOTE: actually is_playing = audio_index != u64_max;
-    audio_index: u64 = std.math.maxInt(u64),
-
     sound_buffer: ?*win_ds.IDirectSoundBuffer = null,
+    last_play_cursor: u32 = NO_LAST_PLAY_CURSOR,
 
-    const samples_per_second: u32 = 48000;
-    const audio_buffer_size: u32 = 48000*4 * 1;
-    const audio_buffer_max_write: u32 = std.mem.alignBackward(u32, (audio_buffer_size / 2), 4); // 3 frame in 60 fps
+    out_data: engine.AudioBuffer = .{},
+
+    const NO_LAST_PLAY_CURSOR: u32 = std.math.maxInt(u32);
+
+    const channels = 2;
+    const bytes_per_sample = 2 * channels;
+    const samples_per_second = 48000;
+    const audio_buffer_size = samples_per_second * bytes_per_sample * 1;
+
+    const audio_buffer_max_write_frames = 3;
+    const audio_buffer_max_write_samples = (samples_per_second / (60 / audio_buffer_max_write_frames));
+    const audio_buffer_max_write_bytes = audio_buffer_max_write_samples * bytes_per_sample;
+
+    const audio_buffer_write_offset = samples_per_second / 120 * bytes_per_sample; // 8ms
 
     fn init_direct_sound(sound: *@This(), window: win.HWND) void {
+        sound.out_data.samples_per_second = samples_per_second;
+        sound.out_data.time = 0;
+        sound.out_data.ptr_samples = audio_buffer_max_write_samples;
+
+        const ptr = win.VirtualAlloc(null, audio_buffer_max_write_bytes, .{ .COMMIT = 1, .RESERVE = 1 }, .{ .PAGE_READWRITE = 1 }) orelse unreachable;
+        sound.out_data.ptr = @ptrCast(@alignCast(ptr));
+
         var format = std.mem.zeroes(win_audio.WAVEFORMATEX);
         format.wFormatTag = win_audio.WAVE_FORMAT_PCM;
-        format.nChannels = 2;
+        format.nChannels = channels;
         format.nSamplesPerSec = samples_per_second;
         format.wBitsPerSample = 16;
         format.nBlockAlign = (format.nChannels * format.wBitsPerSample) / 8;
@@ -219,105 +251,68 @@ const AudioOutput = struct {
         var write_cursor: u32 = 0;
         if (sound.sound_buffer.?.*.GetCurrentPosition(&play_cursor, &write_cursor) != 0) unreachable;
 
-        if (sound.audio_index == std.math.maxInt(u64)) {
-            // probably assumes Play already called
-            sound.audio_index = @divExact(write_cursor, 4);
+        if (sound.last_play_cursor == NO_LAST_PLAY_CURSOR) {
+            sound.last_play_cursor = play_cursor;
         }
 
-        const audio_offset: u32 = @intCast((sound.audio_index*4) % @as(u64, @intCast(audio_buffer_size)));
-        const audio_size: u32 = (write_cursor + audio_buffer_max_write + (audio_buffer_size - audio_offset)) % audio_buffer_size;
+        const time_delta_samples = @divExact((audio_buffer_size + play_cursor - sound.last_play_cursor) % audio_buffer_size, bytes_per_sample);
+        const offset_samples = @divExact((audio_buffer_size + write_cursor - sound.last_play_cursor) % audio_buffer_size, bytes_per_sample);
+        sound.last_play_cursor = play_cursor;
 
-        if (audio_size == 0) return;
+        // we have sound for [time, time + ptr_samples), where time calculated by previous play_cursor.
+        // but already played `offset_samples` samples
+        // so we update sound at [time + offset_samples, time + ptr_samples)
+        // and we offset all writing by audio_buffer_write_offset, so we can write
 
-        var ptr1: ?[*]i16 = null;
-        var ptr1_len: u32 = 0;
-        var ptr2: ?[*]i16 = null;
-        var ptr2_len: u32 = 0;
-        if (sound.sound_buffer.?.*.Lock(audio_offset, audio_size, @ptrCast(&ptr1), &ptr1_len, @ptrCast(&ptr2), &ptr2_len, 0) != 0) unreachable;
+        const skipped_samples: u32 = @min(offset_samples, audio_buffer_max_write_samples);
+        const audio_offset: u32 = (write_cursor + audio_buffer_write_offset) % audio_buffer_size;
+        const audio_size: u32 = (audio_buffer_max_write_samples - skipped_samples) * bytes_per_sample;
 
-        if (ptr1_len % 4 != 0) unreachable;
-        if (ptr2_len % 4 != 0) unreachable;
+        if (audio_size != 0) {
+            var ptr1: ?[*]i16 = null;
+            var ptr1_len: u32 = 0;
+            var ptr2: ?[*]i16 = null;
+            var ptr2_len: u32 = 0;
+            if (sound.sound_buffer.?.*.Lock(audio_offset, audio_size, @ptrCast(&ptr1), &ptr1_len, @ptrCast(&ptr2), &ptr2_len, 0) != 0) unreachable;
 
-        sound.write_chunk(ptr1, ptr1_len);
-        sound.write_chunk(ptr2, ptr2_len);
+            const len1 = @divExact(ptr1_len, bytes_per_sample) * channels;
+            const len2 = @divExact(ptr2_len, bytes_per_sample) * channels;
+            const offset = skipped_samples * channels;
+            const buffer_ptr = sound.out_data.ptr[offset..];
 
-        if (sound.sound_buffer.?.*.Unlock(ptr1, ptr1_len, ptr2, ptr2_len) != 0) unreachable;
-    }
-    fn write_chunk(sound: *@This(), ptr_: ?[*]i16, ptr_len: u32) void {
-        const note_c = 261.63;  // C4
-            const note_eb = 311.13; // Eb4
-            const note_e = 329.63;  // E4
-            const note_g = 392.00;  // G4
-
-        const period: comptime_float = @as(f32, @floatFromInt(samples_per_second)) / (std.math.pi * 2);
-
-        if (ptr_ == null) return;
-
-        var ptr: [*]i16 = ptr_.?;
-        var index: u32 = 0;
-        while (index < ptr_len) : (index += 4) {
-            const minor_magor_period = 2;
-
-            const samples_per_second_f: f32 = @floatFromInt(samples_per_second);
-            const fade_samples: f32 = 0.1 * samples_per_second_f; // 10 ms
-                const phase = @as(f32, @floatFromInt(sound.audio_index));
-            const t = @mod(phase, minor_magor_period * samples_per_second_f);
-
-            const env: f32 = if (t < fade_samples)
-                t / fade_samples
-            else if (t > 2.0 * samples_per_second_f - fade_samples)
-                    (2.0 * samples_per_second_f - t) / fade_samples
-                else
-                    1.0;
-
-            const arg = @as(f32, @floatFromInt(sound.audio_index)) / period;
-            const sin_value = std.math.sin(arg * note_c) + std.math.sin(arg * note_e) + std.math.sin(arg * note_g);
-            const sin_value2 = std.math.sin(arg * note_c) + std.math.sin(arg * note_eb) + std.math.sin(arg * note_g);
-            const value: i16 = @as(i16, @intFromFloat(sin_value * 1000 * env));
-            const value2: i16 = @as(i16, @intFromFloat(sin_value2 * 1000 * env));
-
-            if (sound.audio_index % (minor_magor_period*2*samples_per_second) < minor_magor_period*samples_per_second) {
-                ptr[0] = value;
-                ptr[1] = value;
-            } else {
-                ptr[0] = value2;
-                ptr[1] = value2;
+            @memcpy(ptr1.?, buffer_ptr[0..len1]);
+            if (ptr2) |ptr2_| {
+                @memcpy(ptr2_, buffer_ptr[len1..(len1 + len2)]);
             }
-            ptr += 2;
-            sound.audio_index += 1;
+
+            if (sound.sound_buffer.?.*.Unlock(ptr1, ptr1_len, ptr2, ptr2_len) != 0) unreachable;
         }
+
+        @memset(sound.out_data.ptr[0 .. audio_buffer_max_write_samples * channels], 0);
+        sound.out_data.time += time_delta_samples;
+    }
+
+    fn align4(num: u32) u32 {
+        return std.mem.alignBackward(u32, num, 4);
     }
 };
 
-
-fn DebugTimer(clock: Io.Clock) type {
-    return struct {
-        last_count: Io.Timestamp = Io.Timestamp.zero,
-
-        fn reset(this: *@This()) void {
-            this.last_count = clock.now(global_io);
-        }
-        fn count_milis(this: *@This()) f32 {
-            const now = clock.now(global_io);
-
-            const delta = this.last_count.durationTo(now);
-
-            this.last_count = now;
-
-            return @as(f32, @floatFromInt(delta.nanoseconds)) / std.time.ns_per_ms;
-        }
-    };
-}
-
 var running = true;
 
-var global_io: Io = undefined;
 pub fn main(init: std.process.Init) !void {
-    global_io = init.io;
+    my_io.global_io = init.io;
 
     const hInstance = win.GetModuleHandleW(null) orelse unreachable;
 
     global_back_buffer.resize(.{ .height = 720, .width = 1280 });
+    keyboard_event_buffer.init();
+    keyboard_text_buffer.init();
+
+    const memmory_base_ptr: *anyopaque = @ptrFromInt(if (INTERNAL) (1 << 40) else 0);
+
+    const memory: *engine.Memory = @ptrCast(@alignCast(
+        win.VirtualAlloc(memmory_base_ptr, @intCast(@sizeOf(engine.Memory)), .{ .COMMIT = 1, .RESERVE = 1 }, .{ .PAGE_READWRITE = 1 }) orelse unreachable
+    ));
 
     var window_class = std.mem.zeroes(win.WNDCLASSW);
     window_class.style = .{
@@ -339,7 +334,12 @@ pub fn main(init: std.process.Init) !void {
         .{
             .VISIBLE = 1,
             // OVERLAPPEDWINDOW
-            .TABSTOP = 1, .GROUP = 1, .THICKFRAME = 1, .SYSMENU = 1, .DLGFRAME = 1, .BORDER = 1,
+            .TABSTOP = 1,
+            .GROUP = 1,
+            .THICKFRAME = 1,
+            .SYSMENU = 1,
+            .DLGFRAME = 1,
+            .BORDER = 1,
         },
         win.CW_USEDEFAULT,
         win.CW_USEDEFAULT,
@@ -353,22 +353,18 @@ pub fn main(init: std.process.Init) !void {
 
     const dc = win.GetDC(window) orelse unreachable;
 
-    var sound_output = AudioOutput{};
-    sound_output.init_direct_sound(window);
-    sound_output.update_audio_buffer();
-    sound_output.play();
+    var audio_output = AudioOutput{};
+    audio_output.init_direct_sound(window);
+    audio_output.update_audio_buffer();
+    audio_output.play();
 
-    var frame_timer = DebugTimer(.awake){};
+    var frame_timer = my_io.DebugTimer(.awake){};
     frame_timer.reset();
 
     var message: win.MSG = undefined;
     while (running) {
         while (true) {
-            const message_result = win.PeekMessageW(
-                &message, window,
-                0, 0,
-                .{ .REMOVE = 1 }
-            );
+            const message_result = win.PeekMessageW(&message, window, 0, 0, .{ .REMOVE = 1 });
             if (message_result <= 0) break;
 
             _ = win.TranslateMessage(&message);
@@ -383,14 +379,23 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        update_buffer_image(&global_back_buffer);
+        keyboard_event_buffer.swap();
+        keyboard_text_buffer.swap();
+
+        engine.update_and_render(
+            memory,
+            &global_back_buffer.buffer,
+            &audio_output.out_data,
+            keyboard_event_buffer.read.*.get_slice(),
+            keyboard_text_buffer.read.*.get_slice(),
+        );
 
         const window_size = get_window_size(window);
         global_back_buffer.copy_to_window(dc, window_size);
 
-        sound_output.update_audio_buffer();
+        audio_output.update_audio_buffer();
 
-        std.debug.print("frame time: {d}ms\n", .{ frame_timer.count_milis() });
+        std.debug.print("frame time: {d}ms\n", .{frame_timer.count_milis()});
     }
 
     std.debug.print("END\n", .{});
