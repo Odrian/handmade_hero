@@ -346,6 +346,8 @@ var g_io: Io = undefined;
 var running = true;
 
 pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+
     g_instance = win.GetModuleHandleW(null) orelse win32_panic();
     g_io = init.io;
 
@@ -411,11 +413,39 @@ pub fn main(init: std.process.Init) !void {
     frame_timer.reset();
     dt_timer.reset();
 
+    var state_capture = engine.StateCapture.init(gpa);
+
     while (running) {
         Win32Events.windows_process_events();
 
-        const input_state = Win32Input.get_input_state();
+        var input_state = Win32Input.get_input_state();
         const dt_us = dt_timer.reset_count_micro();
+
+        if (input_state.keyboard.keys['1'].just_pressed != 0) {
+            state_capture.capture(memory) catch {};
+        }
+        if (input_state.keyboard.keys['2'].just_pressed != 0) {
+            state_capture.restore(memory);
+        }
+
+        if (input_state.keyboard.keys['8'].just_pressed != 0) {
+            if (state_capture.state == .recording) {
+                state_capture.state = .none;
+            } else {
+                state_capture.capture(memory) catch {};
+                state_capture.state = .recording;
+            }
+        }
+        if (input_state.keyboard.keys['9'].just_pressed != 0) {
+            state_capture.restore(memory);
+            state_capture.state = .playing;
+        }
+        if (input_state.keyboard.keys['0'].just_pressed != 0) {
+            state_capture.restore(memory);
+            state_capture.state = .playing_looped;
+        }
+
+        state_capture.update(&input_state, memory);
 
         Win32EngineDLL.hot_reload();
         Win32EngineDLL.update_fn(

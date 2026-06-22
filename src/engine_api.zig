@@ -101,3 +101,75 @@ pub const Memory = struct {
     offsetY: i32 = 0,
     buffer: [128]u8,
 };
+
+pub const StateCapture = struct {
+    start_memory: ?*Memory = null,
+    inputs: std.array_list.Managed(InputState),
+    allocator: std.mem.Allocator,
+
+    play_index: usize = 0,
+    state: enum {
+        none,
+        recording,
+        playing,
+        playing_looped,
+    } = .none,
+
+    pub fn init(gpa: std.mem.Allocator) @This() {
+        return .{
+            .allocator = gpa,
+            .inputs = .init(gpa),
+        };
+    }
+
+    // TODO: save to file
+    pub fn capture(
+        this: *@This(),
+        memory: *const Memory,
+    ) error{OutOfMemory}!void {
+        this.inputs.clearRetainingCapacity();
+
+        if (this.start_memory == null) {
+            this.start_memory = try this.allocator.create(Memory);
+        }
+        this.start_memory.?.* = memory.*;
+    }
+
+    pub fn restore(
+        this: *@This(),
+        memory: *Memory,
+    ) void {
+        memory.* = this.start_memory.?.*;
+        this.play_index = 0;
+    }
+
+    pub fn update(this: *@This(), input: *InputState, memory: *Memory) void {
+        switch (this.state) {
+            .none => {
+                @branchHint(.likely);
+            },
+            .recording => {
+                this.inputs.append(input.*) catch {
+                    std.debug.print("StateCapture: OOM when recording", .{});
+                    this.state = .none;
+                };
+            },
+            .playing => {
+                if (this.play_index >= this.inputs.items.len) {
+                    this.state = .none;
+                    return;
+                }
+                input.* = this.inputs.items[this.play_index];
+                this.play_index += 1;
+            },
+            .playing_looped => {
+                if (this.play_index >= this.inputs.items.len) {
+                    this.play_index = 0;
+                    memory.* = this.start_memory.?.*;
+                }
+                input.* = this.inputs.items[this.play_index];
+                this.play_index += 1;
+            },
+        }
+    }
+};
