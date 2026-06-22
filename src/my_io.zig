@@ -18,7 +18,14 @@ pub fn DebugTimer(clock: Io.Clock) type {
         pub fn reset(this: *@This()) void {
             this.last_count = clock.now(global_io);
         }
-        pub fn count_micro(this: *@This()) f32 {
+        pub fn count_micro(this: *const @This()) f32 {
+            const now = clock.now(global_io);
+
+            const delta = this.last_count.durationTo(now);
+
+            return @as(f32, @floatFromInt(delta.nanoseconds)) / std.time.ns_per_us;
+        }
+        pub fn reset_count_micro(this: *@This()) f32 {
             const now = clock.now(global_io);
 
             const delta = this.last_count.durationTo(now);

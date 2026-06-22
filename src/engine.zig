@@ -101,8 +101,10 @@ pub fn update_and_render(
     memory: *Memory,
     buffer: *const BackBuffer,
     audio: *const AudioBuffer,
-    input: *InputState,
+    input: *const InputState,
+    dt_us: f32,
 ) void {
+    _ = dt_us;
     if (input.keyboard.keys['W'].is_down != 0) {
         memory.offsetY += 1;
     }
