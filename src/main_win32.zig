@@ -10,7 +10,7 @@ const win_ds = win32.media.audio.direct_sound;
 const win_audio = win32.media.audio;
 const L = win.L;
 
-const engine = @import("engine.zig");
+const engine = @import("engine_api.zig");
 const my_io = @import("my_io.zig");
 const my_buffer = @import("my_buffer.zig");
 
@@ -73,7 +73,7 @@ const Win32Events = struct {
                 _ = win.BeginPaint(window, &paint);
 
                 const window_rect = get_rect_size(paint.rcPaint);
-                Win32BackBuffer.global_back_buffer.copy_to_window(paint.hdc, window_rect);
+                Win32BackBuffer.g_back_buffer.copy_to_window(paint.hdc, window_rect);
 
                 _ = win.EndPaint(window, &paint);
             },
@@ -90,7 +90,7 @@ const Win32BackBuffer = struct {
     info: win.BITMAPINFO = std.mem.zeroes(win.BITMAPINFO),
     buffer: engine.BackBuffer = .{},
 
-    var global_back_buffer: Win32BackBuffer = .{};
+    var g_back_buffer: Win32BackBuffer = .{};
 
     const bytes_per_pixel: u32 = 4;
 
@@ -141,7 +141,7 @@ const Win32BackBuffer = struct {
 
         const buffer_size = window_size.width * window_size.height * bytes_per_pixel;
         // VirtualAlloc zeroed memory
-        buffer.buffer.ptr = win.VirtualAlloc(null, @intCast(buffer_size), .{ .COMMIT = 1, .RESERVE = 1 }, .{ .PAGE_READWRITE = 1 }) orelse unreachable;
+        buffer.buffer.ptr = win.VirtualAlloc(null, @intCast(buffer_size), .{ .COMMIT = 1, .RESERVE = 1 }, .{ .PAGE_READWRITE = 1 }) orelse win32_panic();
     }
 };
 
@@ -171,7 +171,7 @@ const Win32Audio = struct {
         sound.out_data.time = 0;
         sound.out_data.ptr_samples = audio_buffer_max_write_samples;
 
-        const ptr = win.VirtualAlloc(null, audio_buffer_max_write_bytes, .{ .COMMIT = 1, .RESERVE = 1 }, .{ .PAGE_READWRITE = 1 }) orelse unreachable;
+        const ptr = win.VirtualAlloc(null, audio_buffer_max_write_bytes, .{ .COMMIT = 1, .RESERVE = 1 }, .{ .PAGE_READWRITE = 1 }) orelse win32_panic();
         sound.out_data.ptr = @ptrCast(@alignCast(ptr));
 
         var format = std.mem.zeroes(win_audio.WAVEFORMATEX);
@@ -184,18 +184,18 @@ const Win32Audio = struct {
         format.cbSize = 0;
 
         var direct_sound: ?*win_ds.IDirectSound = undefined;
-        if (win_ds.DirectSoundCreate(null, &direct_sound, null) != 0) unreachable;
+        ds_errify(win_ds.DirectSoundCreate(null, &direct_sound, null));
 
-        if (direct_sound.?.*.SetCooperativeLevel(window, win_ds.DSSCL_PRIORITY) != 0) unreachable;
+        ds_errify(direct_sound.?.*.SetCooperativeLevel(window, win_ds.DSSCL_PRIORITY));
 
         var primary_buffer_description = std.mem.zeroes(win_ds.DSBUFFERDESC);
         primary_buffer_description.dwSize = @sizeOf(@TypeOf(primary_buffer_description));
         primary_buffer_description.dwFlags = win_ds.DSBCAPS_PRIMARYBUFFER;
 
         var primary_buffer: ?*win_ds.IDirectSoundBuffer = undefined;
-        if (direct_sound.?.*.CreateSoundBuffer(&primary_buffer_description, &primary_buffer, null) != 0) unreachable;
+        ds_errify(direct_sound.?.*.CreateSoundBuffer(&primary_buffer_description, &primary_buffer, null));
 
-        if (primary_buffer.?.*.SetFormat(&format) != 0) unreachable;
+        ds_errify(primary_buffer.?.*.SetFormat(&format));
 
         var buffer_description = std.mem.zeroes(win_ds.DSBUFFERDESC);
         buffer_description.dwSize = @sizeOf(@TypeOf(buffer_description));
@@ -204,17 +204,17 @@ const Win32Audio = struct {
         buffer_description.dwBufferBytes = audio_buffer_size;
 
         // create actual buffer
-        if (direct_sound.?.*.CreateSoundBuffer(&buffer_description, &sound.sound_buffer, null) != 0) unreachable;
+        ds_errify(direct_sound.?.*.CreateSoundBuffer(&buffer_description, &sound.sound_buffer, null));
     }
 
     fn play(sound: *@This()) void {
-        if (sound.sound_buffer.?.Play(0, 0, win_ds.DSBPLAY_LOOPING) != 0) unreachable;
+        ds_errify(sound.sound_buffer.?.Play(0, 0, win_ds.DSBPLAY_LOOPING));
     }
 
     fn update_audio_buffer(sound: *@This()) void {
         var play_cursor: u32 = 0;
         var write_cursor: u32 = 0;
-        if (sound.sound_buffer.?.*.GetCurrentPosition(&play_cursor, &write_cursor) != 0) unreachable;
+        ds_errify(sound.sound_buffer.?.*.GetCurrentPosition(&play_cursor, &write_cursor));
 
         if (sound.last_play_cursor == NO_LAST_PLAY_CURSOR) {
             sound.last_play_cursor = play_cursor;
@@ -238,7 +238,7 @@ const Win32Audio = struct {
             var ptr1_len: u32 = 0;
             var ptr2: ?[*]i16 = null;
             var ptr2_len: u32 = 0;
-            if (sound.sound_buffer.?.*.Lock(audio_offset, audio_size, @ptrCast(&ptr1), &ptr1_len, @ptrCast(&ptr2), &ptr2_len, 0) != 0) unreachable;
+            ds_errify(sound.sound_buffer.?.*.Lock(audio_offset, audio_size, @ptrCast(&ptr1), &ptr1_len, @ptrCast(&ptr2), &ptr2_len, 0));
 
             const len1 = @divExact(ptr1_len, bytes_per_sample) * channels;
             const len2 = @divExact(ptr2_len, bytes_per_sample) * channels;
@@ -250,11 +250,15 @@ const Win32Audio = struct {
                 @memcpy(ptr2_, buffer_ptr[len1..(len1 + len2)]);
             }
 
-            if (sound.sound_buffer.?.*.Unlock(ptr1, ptr1_len, ptr2, ptr2_len) != 0) unreachable;
+            ds_errify(sound.sound_buffer.?.*.Unlock(ptr1, ptr1_len, ptr2, ptr2_len));
         }
 
         @memset(sound.out_data.ptr[0 .. audio_buffer_max_write_samples * channels], 0);
         sound.out_data.time += time_delta_samples;
+    }
+
+    fn ds_errify(b: win.BOOL) void {
+        if (b != 0) win32_panic();
     }
 };
 
@@ -285,21 +289,73 @@ const Win32Input = struct {
     }
 };
 
+const Win32EngineDLL = struct {
+    var last_write_time: win.FILETIME = undefined;
+    var engine_dll: ?win.HINSTANCE = null;
+    var update_fn: engine.UpdateAndRenderFn = undefined;
+    var init_fn: engine.InitEngineFn = undefined;
+
+    const dll_name = L("engine_lib.dll");
+    fn reload() void {
+        if (engine_dll != null) {
+            win32_errify(win.FreeLibrary(engine_dll));
+        }
+        engine_dll = win.LoadLibraryW(dll_name) orelse win32_panic();
+        last_write_time = get_dll_last_write_time().?;
+
+        update_fn = @ptrCast(win.GetProcAddress(engine_dll, engine.UpdateAndRenderFnName) orelse win32_panic());
+        init_fn =   @ptrCast(win.GetProcAddress(engine_dll, engine.InitEngineFnName     ) orelse win32_panic());
+
+        init_fn(&g_io);
+    }
+
+    fn hot_reload() void {
+        const current_write_time = get_dll_last_write_time() orelse return;
+
+        if (win.CompareFileTime(&current_write_time, &last_write_time) != 0) {
+            reload();
+        }
+    }
+
+    fn get_dll_last_write_time() ?win.FILETIME {
+        var data: win.WIN32_FILE_ATTRIBUTE_DATA = undefined;
+        if (win.GetFileAttributesExW(
+            dll_name,
+            win.GetFileExInfoStandard,
+            @ptrCast(&data),
+        ) == 0) {
+            return null;
+        }
+
+        return data.ftLastWriteTime;
+    }
+};
+
+fn win32_errify(b: win.BOOL) void {
+    if (b == 0) win32_panic();
+}
+
+fn win32_panic() noreturn {
+    @panic(win.GetLastError().tagName().?);
+}
+
 var g_instance: win.HINSTANCE = undefined;
 var g_window: win.HWND = undefined;
+var g_io: Io = undefined;
 
 var running = true;
 
 pub fn main(init: std.process.Init) !void {
-    g_instance = win.GetModuleHandleW(null) orelse unreachable;
+    g_instance = win.GetModuleHandleW(null) orelse win32_panic();
+    g_io = init.io;
 
     my_io.init_io(init.io);
     Win32Input.init();
-    Win32BackBuffer.global_back_buffer.resize(.{ .height = 720, .width = 1280 });
+    Win32BackBuffer.g_back_buffer.resize(.{ .height = 720, .width = 1280 });
 
     const memmory_base_ptr: ?*anyopaque = @ptrFromInt(if (INTERNAL) (1 << 40) else 0);
     const memory: *engine.Memory = @ptrCast(@alignCast(
-        win.VirtualAlloc(memmory_base_ptr, @intCast(@sizeOf(engine.Memory)), .{ .COMMIT = 1, .RESERVE = 1 }, .{ .PAGE_READWRITE = 1 }) orelse unreachable
+        win.VirtualAlloc(memmory_base_ptr, @intCast(@sizeOf(engine.Memory)), .{ .COMMIT = 1, .RESERVE = 1 }, .{ .PAGE_READWRITE = 1 }) orelse win32_panic()
     ));
 
     var window_class = std.mem.zeroes(win.WNDCLASSW);
@@ -308,12 +364,12 @@ pub fn main(init: std.process.Init) !void {
         .HREDRAW = 1,
         .VREDRAW = 1,
     };
-    window_class.hCursor = win.LoadCursorW(null, win.IDC_ARROW) orelse unreachable;
+    window_class.hCursor = win.LoadCursorW(null, win.IDC_ARROW) orelse win32_panic();
     window_class.lpfnWndProc = &Win32Events.WindowProc;
     window_class.hInstance = g_instance;
     window_class.lpszClassName = L("EngineWindowClass");
 
-    if (win.RegisterClassW(&window_class) == 0) unreachable;
+    win32_errify(win.RegisterClassW(&window_class));
 
     g_window = win.CreateWindowExW(
         .{},
@@ -337,9 +393,11 @@ pub fn main(init: std.process.Init) !void {
         null,
         g_instance,
         null,
-    ) orelse unreachable;
+    ) orelse win32_panic();
 
-    const dc = win.GetDC(g_window) orelse unreachable;
+    const dc = win.GetDC(g_window) orelse win32_panic();
+
+    Win32EngineDLL.reload();
 
     var audio_output = Win32Audio{};
     audio_output.init_direct_sound(g_window);
@@ -359,9 +417,10 @@ pub fn main(init: std.process.Init) !void {
         const input_state = Win32Input.get_input_state();
         const dt_us = dt_timer.reset_count_micro();
 
-        engine.update_and_render(
+        Win32EngineDLL.hot_reload();
+        Win32EngineDLL.update_fn(
             memory,
-            &Win32BackBuffer.global_back_buffer.buffer,
+            &Win32BackBuffer.g_back_buffer.buffer,
             &audio_output.out_data,
             &input_state,
             dt_us,
@@ -388,7 +447,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         const window_size = get_window_size(g_window);
-        Win32BackBuffer.global_back_buffer.copy_to_window(dc, window_size);
+        Win32BackBuffer.g_back_buffer.copy_to_window(dc, window_size);
 
         std.debug.print("frame time: {d} / {d} us\n", .{
             @as(u32, @intFromFloat(frame_us)),

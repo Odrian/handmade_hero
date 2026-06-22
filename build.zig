@@ -7,11 +7,24 @@ pub fn build(b: *std.Build) void {
     const win32_dep = b.dependency("win32", .{});
     const win32_module = win32_dep.module("win32");
 
+    const engine_dll = b.addLibrary(.{
+        .name = "engine_lib",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/engine.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .linkage = .dynamic,
+    });
+
     const exe = b.addExecutable(.{
         .name = "engine",
         .root_module = b.createModule(.{
             .root_source_file = switch (target.result.os.tag) {
                 .windows => b.path("src/main_win32.zig"),
+                // .linux => b.path("src/main_linux.zig"),
+                // .macos => b.path("src/main_macos.zig"),
                 else => @panic("unknown os")
             },
             .target = target,
@@ -27,6 +40,7 @@ pub fn build(b: *std.Build) void {
 
     // exe.subsystem = .windows;
 
+    b.installArtifact(engine_dll);
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run the app");
